@@ -87,6 +87,14 @@ curl -X POST "http://localhost:9091/echo/emitter/directions/v2:computeRoutes" \
 # Returns the captured response instantly, no backend contact
 ```
 
+#### Live upstream + cache fallback (optional)
+
+When **`EMITTER_LIVE_WITH_CACHE_ENABLED=true`**, Emitter **calls your real API on every request** (using **`EMITTER_UPSTREAM_BASE_URL`** + the path after `/echo/emitter`), **persists successful (2xx) responses** under **`captures/live-cache/`** as JSON, and on **configured failures** returns the **last matching cached response** instead. Matching uses **HTTP method, path, query string, raw body, and request headers** (hop-by-hop and `Host` are excluded; you can add more excludes or restrict to an include list — see `emitter/src/main/resources/application.yml`).
+
+- **Default fallback preset:** transport errors (no HTTP response) **and** HTTP **5xx** (`EMITTER_CACHE_FALLBACK_HTTP_STATUSES` defaults to `5xx`). You can set comma-separated codes or tokens such as `non-2xx`, `4xx`, `5xx`, or `502,503`.
+- **Security:** cache files can contain sensitive response data; tune **`cache-match-header-excludes`** (e.g. `authorization`) if tokens should not affect the signature.
+- **Coexistence with WireMock:** With live+cache **disabled** (default), behavior is unchanged: only **`captures/mappings/`** stubs are used.
+
 ### WireMock admin (local dev, no auth)
 
 Use the **emitter HTTP port** so you only need one URL:
@@ -219,6 +227,11 @@ Access WireMock's admin API to inspect, modify, or manually add mappings:
 | `CAPTURE_INSECURE_SSL` | Capture | `false` | Set `true` in development to skip TLS verification (insecure) |
 | `WIREMOCK_PORT` | Emitter | `8090` | Internal WireMock instance port |
 | `WIREMOCK_EXPOSE_PORT` | Docker | `8090` | Host port mapped to WireMock admin interface |
+| `EMITTER_LIVE_WITH_CACHE_ENABLED` | Emitter | `false` | When `true`, proxy to real API, cache 2xx, fallback on configured errors |
+| `EMITTER_UPSTREAM_BASE_URL` | Emitter | _(empty)_ | Real API base URL when live+cache is enabled (same join rules as `BACKEND_BASE_URL` on capture) |
+| `EMITTER_UPSTREAM_INSECURE_SSL` | Emitter | `false` | Dev only: skip TLS verification for upstream |
+| `EMITTER_CACHE_FALLBACK_ON_TRANSPORT` | Emitter | `true` | Whether transport failures consult the live cache |
+| `EMITTER_CACHE_FALLBACK_HTTP_STATUSES` | Emitter | `5xx` | Comma tokens: `5xx`, `4xx`, `non-2xx`, or numeric codes |
 | `echo.emitter.reload-mappings-fixed-delay-ms` | Emitter | _(unset)_ | Automatic reload interval in milliseconds (e.g., `30000` = 30 sec) |
 
 ## Advanced Usage
@@ -248,6 +261,9 @@ Capture records ALL responses, including errors:
 This allows you to test error handling in your application with realistic error responses.
 
 ## Troubleshooting
+
+**Netty / DNS on macOS (`MacOSDnsServerAddressStreamProvider`, `UnsatisfiedLinkError`):**  
+Reactor Netty optionally uses a native macOS DNS resolver. The repo includes `netty-resolver-dns-native-macos` with classifier **`osx-aarch_64`** (Apple Silicon). On **Intel Macs**, change the classifier in `capture/pom.xml` and `emitter/pom.xml` to **`osx-x86_64`**, then rebuild. The log is a **warning** if the native library fails: the JVM falls back to the default resolver and the app usually still runs.
 
 **No mappings being created:**
 - Check that `CAPTURES_DIR` is correctly set and writable

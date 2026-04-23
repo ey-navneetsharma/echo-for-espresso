@@ -9,5 +9,19 @@ echo:
   emitter:
     captures-dir: ${CAPTURES_DIR:./captures}
     wire-mock-port: ${WIREMOCK_PORT:8090}
+    # Live upstream + disk cache (optional). When false, emitter replays WireMock file mappings only.
+    live-with-cache-enabled: ${EMITTER_LIVE_WITH_CACHE_ENABLED:false}
+    # Required when live-with-cache-enabled is true — same idea as BACKEND_BASE_URL on capture (no trailing slash recommended).
+    upstream-base-url: ${EMITTER_UPSTREAM_BASE_URL:}
+    upstream-insecure-ssl: ${EMITTER_UPSTREAM_INSECURE_SSL:false}
+    # Default preset: transport errors + HTTP 5xx consult live-cache (comma tokens: 5xx, 4xx, non-2xx, or numeric codes).
+    cache-fallback-on-transport: ${EMITTER_CACHE_FALLBACK_ON_TRANSPORT:true}
+    cache-fallback-http-statuses: ${EMITTER_CACHE_FALLBACK_HTTP_STATUSES:5xx}
+    # Optional: header names excluded from cache signature (case-insensitive), e.g. authorization
+    # cache-match-header-excludes:
+    #   - authorization
+    # When non-empty, only these headers participate in the signature:
+    # cache-match-header-includes:
+    #   - content-type
     # Optional: reload mappings from disk on this interval (ms). Omit to disable.
     # reload-mappings-fixed-delay-ms: 30000

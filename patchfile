@@ -1,0 +1,1167 @@
+diff --git a/.env.example b/.env.example
+index 594eeaa..6c805ca 100644
+--- a/.env.example
++++ b/.env.example
+@@ -12,4 +12,13 @@ CAPTURE_INSECURE_SSL=false
+ # Optional: host ports mapped into containers
+ CAPTURE_PORT=9090
+ EMITTER_PORT=9091
+-WIREMOCK_EXPOSE_PORT=8090
+\ No newline at end of file
++WIREMOCK_EXPOSE_PORT=8090
++
++# Emitter — optional live upstream + disk cache (see README). Default: WireMock file replay only.
++EMITTER_LIVE_WITH_CACHE_ENABLED=false
++# When live+cache is true, set to your real API origin (no trailing slash recommended), e.g. https://api.example.com
++EMITTER_UPSTREAM_BASE_URL=
++EMITTER_UPSTREAM_INSECURE_SSL=false
++EMITTER_CACHE_FALLBACK_ON_TRANSPORT=true
++# Comma-separated: 5xx, 4xx, non-2xx, or codes like 500,502
++EMITTER_CACHE_FALLBACK_HTTP_STATUSES=5xx
+\ No newline at end of file
+diff --git a/README.md b/README.md
+index 85a125e..c4c409e 100644
+--- a/README.md
++++ b/README.md
+@@ -87,6 +87,14 @@ curl -X POST "http://localhost:9091/echo/emitter/directions/v2:computeRoutes" \
+ # Returns the captured response instantly, no backend contact
+ ```
+ 
++#### Live upstream + cache fallback (optional)
++
++When **`EMITTER_LIVE_WITH_CACHE_ENABLED=true`**, Emitter **calls your real API on every request** (using **`EMITTER_UPSTREAM_BASE_URL`** + the path after `/echo/emitter`), **persists successful (2xx) responses** under **`captures/live-cache/`** as JSON, and on **configured failures** returns the **last matching cached response** instead. Matching uses **HTTP method, path, query string, raw body, and request headers** (hop-by-hop and `Host` are excluded; you can add more excludes or restrict to an include list — see `emitter/src/main/resources/application.yml`).
++
++- **Default fallback preset:** transport errors (no HTTP response) **and** HTTP **5xx** (`EMITTER_CACHE_FALLBACK_HTTP_STATUSES` defaults to `5xx`). You can set comma-separated codes or tokens such as `non-2xx`, `4xx`, `5xx`, or `502,503`.
++- **Security:** cache files can contain sensitive response data; tune **`cache-match-header-excludes`** (e.g. `authorization`) if tokens should not affect the signature.
++- **Coexistence with WireMock:** With live+cache **disabled** (default), behavior is unchanged: only **`captures/mappings/`** stubs are used.
++
+ ### WireMock admin (local dev, no auth)
+ 
+ Use the **emitter HTTP port** so you only need one URL:
+@@ -219,6 +227,11 @@ Access WireMock's admin API to inspect, modify, or manually add mappings:
+ | `CAPTURE_INSECURE_SSL` | Capture | `false` | Set `true` in development to skip TLS verification (insecure) |
+ | `WIREMOCK_PORT` | Emitter | `8090` | Internal WireMock instance port |
+ | `WIREMOCK_EXPOSE_PORT` | Docker | `8090` | Host port mapped to WireMock admin interface |
++| `EMITTER_LIVE_WITH_CACHE_ENABLED` | Emitter | `false` | When `true`, proxy to real API, cache 2xx, fallback on configured errors |
++| `EMITTER_UPSTREAM_BASE_URL` | Emitter | _(empty)_ | Real API base URL when live+cache is enabled (same join rules as `BACKEND_BASE_URL` on capture) |
++| `EMITTER_UPSTREAM_INSECURE_SSL` | Emitter | `false` | Dev only: skip TLS verification for upstream |
++| `EMITTER_CACHE_FALLBACK_ON_TRANSPORT` | Emitter | `true` | Whether transport failures consult the live cache |
++| `EMITTER_CACHE_FALLBACK_HTTP_STATUSES` | Emitter | `5xx` | Comma tokens: `5xx`, `4xx`, `non-2xx`, or numeric codes |
+ | `echo.emitter.reload-mappings-fixed-delay-ms` | Emitter | _(unset)_ | Automatic reload interval in milliseconds (e.g., `30000` = 30 sec) |
+ 
+ ## Advanced Usage
+@@ -249,6 +262,9 @@ This allows you to test error handling in your application with realistic error
+ 
+ ## Troubleshooting
+ 
++**Netty / DNS on macOS (`MacOSDnsServerAddressStreamProvider`, `UnsatisfiedLinkError`):**  
++Reactor Netty optionally uses a native macOS DNS resolver. The repo includes `netty-resolver-dns-native-macos` with classifier **`osx-aarch_64`** (Apple Silicon). On **Intel Macs**, change the classifier in `capture/pom.xml` and `emitter/pom.xml` to **`osx-x86_64`**, then rebuild. The log is a **warning** if the native library fails: the JVM falls back to the default resolver and the app usually still runs.
++
+ **No mappings being created:**
+ - Check that `CAPTURES_DIR` is correctly set and writable
+ - Verify requests are reaching Capture (check logs)
+diff --git a/capture/pom.xml b/capture/pom.xml
+index 72e860a..c8a5028 100644
+--- a/capture/pom.xml
++++ b/capture/pom.xml
+@@ -20,6 +20,13 @@
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-webflux</artifactId>
+         </dependency>
++        <!-- macOS: native DNS resolver for Netty/Reactor (fixes DnsServerAddressStreamProvider / UnsatisfiedLinkError). -->
++        <dependency>
++            <groupId>io.netty</groupId>
++            <artifactId>netty-resolver-dns-native-macos</artifactId>
++            <classifier>osx-aarch_64</classifier>
++            <scope>runtime</scope>
++        </dependency>
+         <dependency>
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-validation</artifactId>
+diff --git a/captures/live-cache/.gitkeep b/captures/live-cache/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 08b02c9..6517103 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -25,5 +25,10 @@ services:
+     environment:
+       CAPTURES_DIR: /data/captures
+       WIREMOCK_PORT: "8090"
++      EMITTER_LIVE_WITH_CACHE_ENABLED: ${EMITTER_LIVE_WITH_CACHE_ENABLED:-false}
++      EMITTER_UPSTREAM_BASE_URL: ${EMITTER_UPSTREAM_BASE_URL:-}
++      EMITTER_UPSTREAM_INSECURE_SSL: ${EMITTER_UPSTREAM_INSECURE_SSL:-false}
++      EMITTER_CACHE_FALLBACK_ON_TRANSPORT: ${EMITTER_CACHE_FALLBACK_ON_TRANSPORT:-true}
++      EMITTER_CACHE_FALLBACK_HTTP_STATUSES: ${EMITTER_CACHE_FALLBACK_HTTP_STATUSES:-5xx}
+     volumes:
+       - ./captures:/data/captures
+diff --git a/emitter/pom.xml b/emitter/pom.xml
+index 2521af3..6f969b5 100644
+--- a/emitter/pom.xml
++++ b/emitter/pom.xml
+@@ -13,13 +13,20 @@
+ 
+     <artifactId>echo-emitter</artifactId>
+     <name>Echo Emitter</name>
+-    <description>Replays recorded request/response mappings; returns 500 when no match</description>
++    <description>Replays WireMock mappings, or optional live upstream with disk-backed cache fallback</description>
+ 
+     <dependencies>
+         <dependency>
+             <groupId>org.springframework.boot</groupId>
+             <artifactId>spring-boot-starter-webflux</artifactId>
+         </dependency>
++        <!-- macOS: native DNS resolver for Netty/Reactor (fixes DnsServerAddressStreamProvider / UnsatisfiedLinkError). -->
++        <dependency>
++            <groupId>io.netty</groupId>
++            <artifactId>netty-resolver-dns-native-macos</artifactId>
++            <classifier>osx-aarch_64</classifier>
++            <scope>runtime</scope>
++        </dependency>
+         <dependency>
+             <groupId>org.wiremock</groupId>
+             <artifactId>wiremock-standalone</artifactId>
+@@ -30,6 +37,12 @@
+             <artifactId>spring-boot-starter-test</artifactId>
+             <scope>test</scope>
+         </dependency>
++        <dependency>
++            <groupId>com.squareup.okhttp3</groupId>
++            <artifactId>mockwebserver</artifactId>
++            <version>4.12.0</version>
++            <scope>test</scope>
++        </dependency>
+     </dependencies>
+ 
+     <build>
+diff --git a/emitter/src/main/java/com/echo/emitter/cache/CacheFallbackMatcher.java b/emitter/src/main/java/com/echo/emitter/cache/CacheFallbackMatcher.java
+new file mode 100644
+index 0000000..edd2e53
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/cache/CacheFallbackMatcher.java
+@@ -0,0 +1,55 @@
++package com.echo.emitter.cache;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.function.IntPredicate;
++
++/**
++ * Decides whether an upstream HTTP status or transport failure should trigger a cache lookup.
++ */
++public final class CacheFallbackMatcher {
++
++    private final boolean fallbackOnTransport;
++    private final List<IntPredicate> statusPredicates;
++
++    private CacheFallbackMatcher(boolean fallbackOnTransport, List<IntPredicate> statusPredicates) {
++        this.fallbackOnTransport = fallbackOnTransport;
++        this.statusPredicates = List.copyOf(statusPredicates);
++    }
++
++    public static CacheFallbackMatcher parse(boolean fallbackOnTransport, String statusSpec) {
++        List<IntPredicate> predicates = new ArrayList<>();
++        if (statusSpec != null && !statusSpec.isBlank()) {
++            for (String raw : statusSpec.split(",")) {
++                String token = raw.trim().toLowerCase(Locale.ROOT);
++                if (token.isEmpty()) {
++                    continue;
++                }
++                switch (token) {
++                    case "5xx" -> predicates.add(code -> code >= 500 && code <= 599);
++                    case "4xx" -> predicates.add(code -> code >= 400 && code <= 499);
++                    case "non-2xx" -> predicates.add(code -> code < 200 || code >= 300);
++                    case "non-3xx" -> predicates.add(code -> code < 300 || code >= 400);
++                    default -> {
++                        try {
++                            int exact = Integer.parseInt(token);
++                            predicates.add(code -> code == exact);
++                        } catch (NumberFormatException ignored) {
++                            // skip unknown token
++                        }
++                    }
++                }
++            }
++        }
++        return new CacheFallbackMatcher(fallbackOnTransport, predicates);
++    }
++
++    public boolean fallbackOnTransport() {
++        return fallbackOnTransport;
++    }
++
++    public boolean matchesHttpStatus(int statusCode) {
++        return statusPredicates.stream().anyMatch(p -> p.test(statusCode));
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/cache/CachedExchange.java b/emitter/src/main/java/com/echo/emitter/cache/CachedExchange.java
+new file mode 100644
+index 0000000..722828f
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/cache/CachedExchange.java
+@@ -0,0 +1,39 @@
++package com.echo.emitter.cache;
++
++import org.springframework.http.HttpHeaders;
++
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Serialized form stored under {@code captures/live-cache/*.json}.
++ */
++public record CachedExchange(
++    String signatureHex,
++    String method,
++    String pathWithQuery,
++    Map<String, List<String>> requestHeaders,
++    String requestBodyBase64,
++    int responseStatus,
++    Map<String, List<String>> responseHeaders,
++    String responseBodyBase64
++) {
++    public HttpHeaders responseHeadersAsHttpHeaders() {
++        HttpHeaders h = new HttpHeaders();
++        if (responseHeaders != null) {
++            responseHeaders.forEach((name, values) -> {
++                if (name != null && values != null) {
++                    h.addAll(name, values);
++                }
++            });
++        }
++        return h;
++    }
++
++    public byte[] responseBodyBytes() {
++        if (responseBodyBase64 == null || responseBodyBase64.isEmpty()) {
++            return new byte[0];
++        }
++        return java.util.Base64.getDecoder().decode(responseBodyBase64);
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/cache/LiveResponseCache.java b/emitter/src/main/java/com/echo/emitter/cache/LiveResponseCache.java
+new file mode 100644
+index 0000000..841f567
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/cache/LiveResponseCache.java
+@@ -0,0 +1,95 @@
++package com.echo.emitter.cache;
++
++import com.echo.emitter.config.EmitterProperties;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.stereotype.Component;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++@Component
++public class LiveResponseCache {
++
++    private static final String LIVE_CACHE_SUBDIR = "live-cache";
++
++    private final Path cacheDir;
++    private final ObjectMapper objectMapper;
++    private final ConcurrentHashMap<String, CachedExchange> memory = new ConcurrentHashMap<>();
++
++    public LiveResponseCache(EmitterProperties properties, ObjectMapper objectMapper) {
++        this.cacheDir = Path.of(properties.capturesDir()).toAbsolutePath().resolve(LIVE_CACHE_SUBDIR);
++        this.objectMapper = objectMapper;
++    }
++
++    /**
++     * Persists a successful upstream exchange for later fallback.
++     */
++    public void put(
++            String signatureHex,
++            HttpMethod method,
++            String pathWithQuery,
++            HttpHeaders requestHeaders,
++            byte[] requestBody,
++            int responseStatus,
++            HttpHeaders responseHeaders,
++            byte[] responseBody
++    ) throws IOException {
++        Files.createDirectories(cacheDir);
++        CachedExchange entry = new CachedExchange(
++            signatureHex,
++            method.name(),
++            pathWithQuery,
++            headersToMap(requestHeaders),
++            java.util.Base64.getEncoder().encodeToString(requestBody != null ? requestBody : new byte[0]),
++            responseStatus,
++            headersToMap(responseHeaders),
++            java.util.Base64.getEncoder().encodeToString(responseBody != null ? responseBody : new byte[0])
++        );
++        Path target = cacheDir.resolve(signatureHex + ".json");
++        Path tmp = cacheDir.resolve(signatureHex + ".json.tmp");
++        objectMapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), entry);
++        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
++        memory.put(signatureHex, entry);
++    }
++
++    public CachedExchange get(String signatureHex) throws IOException {
++        CachedExchange cached = memory.get(signatureHex);
++        if (cached != null) {
++            return cached;
++        }
++        Path file = cacheDir.resolve(signatureHex + ".json");
++        if (!Files.isRegularFile(file)) {
++            return null;
++        }
++        CachedExchange loaded = objectMapper.readValue(file.toFile(), CachedExchange.class);
++        memory.put(signatureHex, loaded);
++        return loaded;
++    }
++
++    private static Map<String, List<String>> headersToMap(HttpHeaders headers) {
++        Map<String, List<String>> map = new LinkedHashMap<>();
++        headers.forEach((name, values) -> {
++            if (name != null && values != null && !values.isEmpty() && !isHopByHop(name)) {
++                map.put(name, new ArrayList<>(values));
++            }
++        });
++        return map;
++    }
++
++    private static boolean isHopByHop(String name) {
++        String lower = name.toLowerCase(Locale.ROOT);
++        return "connection".equals(lower) || "keep-alive".equals(lower)
++            || "transfer-encoding".equals(lower) || "host".equals(lower);
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/cache/RequestSignature.java b/emitter/src/main/java/com/echo/emitter/cache/RequestSignature.java
+new file mode 100644
+index 0000000..31894ca
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/cache/RequestSignature.java
+@@ -0,0 +1,103 @@
++package com.echo.emitter.cache;
++
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++
++/**
++ * Stable SHA-256 over method, path+query, body, and filtered request headers.
++ */
++public final class RequestSignature {
++
++    private static final Set<String> HOP_BY_HOP = Set.of(
++        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
++        "te", "trailers", "transfer-encoding", "upgrade", "host"
++    );
++
++    private RequestSignature() {
++    }
++
++    public static String hexDigest(
++            HttpMethod method,
++            String pathWithQuery,
++            byte[] body,
++            HttpHeaders headers,
++            List<String> includeOnlyLowercase,
++            List<String> extraExcludesLowercase
++    ) {
++        String canonical = canonicalString(method, pathWithQuery, body, headers, includeOnlyLowercase, extraExcludesLowercase);
++        try {
++            MessageDigest md = MessageDigest.getInstance("SHA-256");
++            byte[] hash = md.digest(canonical.getBytes(StandardCharsets.UTF_8));
++            StringBuilder sb = new StringBuilder(hash.length * 2);
++            for (byte b : hash) {
++                sb.append(String.format(Locale.ROOT, "%02x", b));
++            }
++            return sb.toString();
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    static String canonicalString(
++            HttpMethod method,
++            String pathWithQuery,
++            byte[] body,
++            HttpHeaders headers,
++            List<String> includeOnlyLowercase,
++            List<String> extraExcludesLowercase
++    ) {
++        StringBuilder sb = new StringBuilder();
++        sb.append(method.name()).append('\n');
++        sb.append(pathWithQuery).append('\n');
++        sb.append(java.util.Base64.getEncoder().encodeToString(body != null ? body : new byte[0])).append('\n');
++
++        TreeMap<String, List<String>> sorted = new TreeMap<>();
++        headers.forEach((name, values) -> {
++            if (name == null || values == null || values.isEmpty()) {
++                return;
++            }
++            String lower = name.toLowerCase(Locale.ROOT);
++            if (HOP_BY_HOP.contains(lower)) {
++                return;
++            }
++            if (extraExcludesLowercase != null) {
++                for (String ex : extraExcludesLowercase) {
++                    if (ex != null && lower.equals(ex.toLowerCase(Locale.ROOT))) {
++                        return;
++                    }
++                }
++            }
++            if (includeOnlyLowercase != null && !includeOnlyLowercase.isEmpty()) {
++                boolean allowed = false;
++                for (String inc : includeOnlyLowercase) {
++                    if (inc != null && lower.equals(inc.toLowerCase(Locale.ROOT))) {
++                        allowed = true;
++                        break;
++                    }
++                }
++                if (!allowed) {
++                    return;
++                }
++            }
++            sorted.put(lower, new ArrayList<>(values));
++        });
++        for (Map.Entry<String, List<String>> e : sorted.entrySet()) {
++            e.getValue().sort(Comparator.naturalOrder());
++            for (String v : e.getValue()) {
++                sb.append(e.getKey()).append(':').append(v).append('\n');
++            }
++        }
++        return sb.toString();
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/config/EmitterProperties.java b/emitter/src/main/java/com/echo/emitter/config/EmitterProperties.java
+index 1b374d4..f1c2f9b 100644
+--- a/emitter/src/main/java/com/echo/emitter/config/EmitterProperties.java
++++ b/emitter/src/main/java/com/echo/emitter/config/EmitterProperties.java
+@@ -2,13 +2,44 @@ package com.echo.emitter.config;
+ 
+ import org.springframework.boot.context.properties.ConfigurationProperties;
+ 
++import java.util.List;
++
+ @ConfigurationProperties(prefix = "echo.emitter")
+ public record EmitterProperties(
+     String capturesDir,
+     /**
+      * TCP port for embedded WireMock. Default 8090. Use {@code 0} for a dynamic free port (e.g. tests).
+      */
+-    Integer wireMockPort
++    Integer wireMockPort,
++    /**
++     * When true, {@code /echo/emitter/**} calls the real upstream first, persists 2xx responses under {@code captures/live-cache/},
++     * and on configured failures returns the last matching cached response.
++     */
++    Boolean liveWithCacheEnabled,
++    /**
++     * Base URL of the real API (scheme + host + optional path prefix). Concatenated with the path after {@code /echo/emitter}.
++     */
++    String upstreamBaseUrl,
++    /**
++     * Dev only: trust any TLS certificate for the upstream (same idea as {@code CAPTURE_INSECURE_SSL} on capture).
++     */
++    Boolean upstreamInsecureSsl,
++    /**
++     * When true, transport/TLS/DNS/timeout failures consult the live cache.
++     */
++    Boolean cacheFallbackOnTransport,
++    /**
++     * Comma-separated HTTP status rules for cache fallback, e.g. {@code 5xx}, {@code non-2xx}, {@code 500,502}.
++     */
++    String cacheFallbackHttpStatuses,
++    /**
++     * Header names (case-insensitive) excluded from the cache signature (e.g. {@code authorization}).
++     */
++    List<String> cacheMatchHeaderExcludes,
++    /**
++     * When non-empty, only these header names (case-insensitive) participate in the cache signature.
++     */
++    List<String> cacheMatchHeaderIncludes
+ ) {
+     public EmitterProperties {
+         if (capturesDir == null || capturesDir.isBlank()) {
+@@ -17,5 +48,26 @@ public record EmitterProperties(
+         if (wireMockPort == null) {
+             wireMockPort = 8090;
+         }
++        if (liveWithCacheEnabled == null) {
++            liveWithCacheEnabled = false;
++        }
++        if (upstreamInsecureSsl == null) {
++            upstreamInsecureSsl = false;
++        }
++        if (cacheFallbackOnTransport == null) {
++            cacheFallbackOnTransport = true;
++        }
++        if (cacheFallbackHttpStatuses == null || cacheFallbackHttpStatuses.isBlank()) {
++            cacheFallbackHttpStatuses = "5xx";
++        }
++        if (upstreamBaseUrl == null) {
++            upstreamBaseUrl = "";
++        }
++        if (cacheMatchHeaderExcludes == null) {
++            cacheMatchHeaderExcludes = List.of();
++        }
++        if (cacheMatchHeaderIncludes == null) {
++            cacheMatchHeaderIncludes = List.of();
++        }
+     }
+ }
+diff --git a/emitter/src/main/java/com/echo/emitter/config/EmitterUpstreamConfiguration.java b/emitter/src/main/java/com/echo/emitter/config/EmitterUpstreamConfiguration.java
+new file mode 100644
+index 0000000..ffca3b7
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/config/EmitterUpstreamConfiguration.java
+@@ -0,0 +1,45 @@
++package com.echo.emitter.config;
++
++import com.echo.emitter.upstream.UpstreamClient;
++import io.netty.handler.ssl.SslContextBuilder;
++import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
++import org.springframework.beans.factory.annotation.Qualifier;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Conditional;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.http.client.reactive.ReactorClientHttpConnector;
++import org.springframework.web.reactive.function.client.WebClient;
++import org.springframework.web.util.DefaultUriBuilderFactory;
++import reactor.netty.http.client.HttpClient;
++
++import javax.net.ssl.SSLException;
++
++@Configuration
++@Conditional(LiveCacheUpstreamEnabledCondition.class)
++public class EmitterUpstreamConfiguration {
++
++    @Bean(name = "upstreamWebClient")
++    public WebClient upstreamWebClient(EmitterProperties props) {
++        DefaultUriBuilderFactory factory = new DefaultUriBuilderFactory();
++        factory.setEncodingMode(DefaultUriBuilderFactory.EncodingMode.NONE);
++        WebClient.Builder builder = WebClient.builder().uriBuilderFactory(factory);
++        if (Boolean.TRUE.equals(props.upstreamInsecureSsl())) {
++            try {
++                var sslContext = SslContextBuilder.forClient()
++                    .trustManager(InsecureTrustManagerFactory.INSTANCE)
++                    .build();
++                HttpClient httpClient = HttpClient.create()
++                    .secure(spec -> spec.sslContext(sslContext));
++                return builder.clientConnector(new ReactorClientHttpConnector(httpClient)).build();
++            } catch (SSLException e) {
++                throw new IllegalStateException("Failed to build insecure SSL context for upstream", e);
++            }
++        }
++        return builder.build();
++    }
++
++    @Bean
++    public UpstreamClient upstreamClient(@Qualifier("upstreamWebClient") WebClient upstreamWebClient) {
++        return new UpstreamClient(upstreamWebClient);
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/config/LiveCacheUpstreamEnabledCondition.java b/emitter/src/main/java/com/echo/emitter/config/LiveCacheUpstreamEnabledCondition.java
+new file mode 100644
+index 0000000..82e472f
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/config/LiveCacheUpstreamEnabledCondition.java
+@@ -0,0 +1,21 @@
++package com.echo.emitter.config;
++
++import org.springframework.context.annotation.Condition;
++import org.springframework.context.annotation.ConditionContext;
++import org.springframework.core.type.AnnotatedTypeMetadata;
++
++/**
++ * True when live+cache mode is on and a non-blank upstream base URL is configured.
++ */
++public class LiveCacheUpstreamEnabledCondition implements Condition {
++
++    @Override
++    public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
++        String live = context.getEnvironment().getProperty("echo.emitter.live-with-cache-enabled", "false");
++        if (!Boolean.parseBoolean(live)) {
++            return false;
++        }
++        String url = context.getEnvironment().getProperty("echo.emitter.upstream-base-url", "");
++        return url != null && !url.isBlank();
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/handler/EmitterHandler.java b/emitter/src/main/java/com/echo/emitter/handler/EmitterHandler.java
+index d3ddc51..12a7f18 100644
+--- a/emitter/src/main/java/com/echo/emitter/handler/EmitterHandler.java
++++ b/emitter/src/main/java/com/echo/emitter/handler/EmitterHandler.java
+@@ -1,15 +1,34 @@
+ package com.echo.emitter.handler;
+ 
++import com.echo.emitter.cache.CacheFallbackMatcher;
++import com.echo.emitter.cache.CachedExchange;
++import com.echo.emitter.cache.LiveResponseCache;
++import com.echo.emitter.cache.RequestSignature;
+ import com.echo.emitter.client.WireMockForwardClient;
++import com.echo.emitter.config.EmitterProperties;
++import com.echo.emitter.upstream.UpstreamClient;
++import com.echo.emitter.upstream.UpstreamResult;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.node.ObjectNode;
++import jakarta.annotation.PostConstruct;
+ import org.springframework.core.io.buffer.DataBuffer;
+ import org.springframework.http.HttpHeaders;
+ import org.springframework.http.HttpMethod;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.http.MediaType;
++import org.springframework.beans.factory.ObjectProvider;
+ import org.springframework.stereotype.Component;
+ import org.springframework.web.reactive.function.server.ServerRequest;
+ import org.springframework.web.reactive.function.server.ServerResponse;
++import reactor.core.publisher.Flux;
+ import reactor.core.publisher.Mono;
++import reactor.core.scheduler.Schedulers;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Locale;
++import java.util.Objects;
+ 
+ @Component
+ public class EmitterHandler {
+@@ -18,9 +37,33 @@ public class EmitterHandler {
+     private static final String BACKEND_DOWN_MESSAGE = "Backend is down: no recorded response for this request";
+ 
+     private final WireMockForwardClient wireMockForwardClient;
++    private final EmitterProperties properties;
++    private final ObjectProvider<UpstreamClient> upstreamClient;
++    private final LiveResponseCache liveResponseCache;
++    private final ObjectMapper objectMapper;
++
++    private CacheFallbackMatcher fallbackMatcher;
+ 
+-    public EmitterHandler(WireMockForwardClient wireMockForwardClient) {
++    public EmitterHandler(
++            WireMockForwardClient wireMockForwardClient,
++            EmitterProperties properties,
++            ObjectProvider<UpstreamClient> upstreamClient,
++            LiveResponseCache liveResponseCache,
++            ObjectMapper objectMapper
++    ) {
+         this.wireMockForwardClient = wireMockForwardClient;
++        this.properties = properties;
++        this.upstreamClient = upstreamClient;
++        this.liveResponseCache = liveResponseCache;
++        this.objectMapper = objectMapper;
++    }
++
++    @PostConstruct
++    void initFallbackMatcher() {
++        this.fallbackMatcher = CacheFallbackMatcher.parse(
++            properties.cacheFallbackOnTransport(),
++            properties.cacheFallbackHttpStatuses()
++        );
+     }
+ 
+     public Mono<ServerResponse> replay(ServerRequest request) {
+@@ -33,12 +76,27 @@ public class EmitterHandler {
+             stubPath = "/";
+         }
+         String query = request.uri().getRawQuery();
+-        String uri = query != null && !query.isBlank() ? stubPath + "?" + query : stubPath;
++        String pathWithQuery = query != null && !query.isBlank() ? stubPath + "?" + query : stubPath;
+         HttpMethod method = request.method();
+         HttpHeaders headers = request.headers().asHttpHeaders();
+         var body = request.bodyToFlux(DataBuffer.class);
+ 
+-        return wireMockForwardClient.forward(method, uri, headers, body)
++        if (Boolean.TRUE.equals(properties.liveWithCacheEnabled())) {
++            if (properties.upstreamBaseUrl() == null || properties.upstreamBaseUrl().isBlank()) {
++                return ServerResponse.status(HttpStatus.BAD_REQUEST)
++                    .contentType(MediaType.TEXT_PLAIN)
++                    .bodyValue("echo.emitter.upstream-base-url is required when echo.emitter.live-with-cache-enabled is true.");
++            }
++            UpstreamClient client = upstreamClient.getIfAvailable();
++            if (client == null) {
++                return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
++                    .contentType(MediaType.TEXT_PLAIN)
++                    .bodyValue("Upstream client is not available; check echo.emitter.upstream-base-url and live-with-cache-enabled.");
++            }
++            return replayLive(client, method, pathWithQuery, headers, body);
++        }
++
++        return wireMockForwardClient.forward(method, pathWithQuery, headers, body)
+             .flatMap(response -> {
+                 if (response.statusCode() == HttpStatus.NOT_FOUND) {
+                     return ServerResponse.status(HttpStatus.INTERNAL_SERVER_ERROR)
+@@ -63,8 +121,155 @@ public class EmitterHandler {
+                 .bodyValue(BACKEND_DOWN_MESSAGE));
+     }
+ 
++    private Mono<ServerResponse> replayLive(
++            UpstreamClient upstream,
++            HttpMethod method,
++            String pathWithQuery,
++            HttpHeaders headers,
++            Flux<DataBuffer> bodyFlux
++    ) {
++        List<String> includes = properties.cacheMatchHeaderIncludes().stream()
++            .filter(Objects::nonNull)
++            .map(s -> s.toLowerCase(Locale.ROOT))
++            .toList();
++        List<String> excludes = properties.cacheMatchHeaderExcludes().stream()
++            .filter(Objects::nonNull)
++            .map(s -> s.toLowerCase(Locale.ROOT))
++            .toList();
++
++        return bodyFlux.collectList()
++            .flatMap(buffers -> {
++                byte[] bodyBytes = mergeBuffers(buffers);
++                String signatureHex = RequestSignature.hexDigest(method, pathWithQuery, bodyBytes, headers, includes, excludes);
++                String base = properties.upstreamBaseUrl().trim();
++                if (base.endsWith("/") && pathWithQuery.startsWith("/")) {
++                    base = base.substring(0, base.length() - 1);
++                }
++                String absoluteUrl = base + pathWithQuery;
++                return upstream.exchange(method, absoluteUrl, headers, bodyBytes)
++                    .flatMap(result -> handleUpstreamResult(signatureHex, method, pathWithQuery, headers, bodyBytes, result));
++            });
++    }
++
++    private Mono<ServerResponse> handleUpstreamResult(
++            String signatureHex,
++            HttpMethod method,
++            String pathWithQuery,
++            HttpHeaders requestHeaders,
++            byte[] requestBody,
++            UpstreamResult result
++    ) {
++        if (result instanceof UpstreamResult.TransportFailure tf) {
++            if (!fallbackMatcher.fallbackOnTransport()) {
++                return transportErrorResponse(tf);
++            }
++            return Mono.fromCallable(() -> {
++                    try {
++                        return liveResponseCache.get(signatureHex);
++                    } catch (IOException e) {
++                        return null;
++                    }
++                })
++                .subscribeOn(Schedulers.boundedElastic())
++                .flatMap(cached -> cached != null ? fromCached(cached) : transportErrorResponse(tf));
++        }
++        UpstreamResult.HttpResponse hr = (UpstreamResult.HttpResponse) result;
++        int statusCode = hr.status();
++        if (statusCode >= 200 && statusCode <= 299) {
++            return Mono.fromRunnable(() -> {
++                    try {
++                        liveResponseCache.put(
++                            signatureHex,
++                            method,
++                            pathWithQuery,
++                            requestHeaders,
++                            requestBody,
++                            hr.status(),
++                            hr.headers(),
++                            hr.body()
++                        );
++                    } catch (IOException e) {
++                        throw new RuntimeException(e);
++                    }
++                })
++                .subscribeOn(Schedulers.boundedElastic())
++                .then(fromUpstream(hr))
++                .onErrorResume(e -> fromUpstream(hr));
++        }
++        if (fallbackMatcher.matchesHttpStatus(hr.status())) {
++            return Mono.fromCallable(() -> {
++                    try {
++                        return liveResponseCache.get(signatureHex);
++                    } catch (IOException e) {
++                        return null;
++                    }
++                })
++                .subscribeOn(Schedulers.boundedElastic())
++                .flatMap(cached -> cached != null ? fromCached(cached) : fromUpstream(hr));
++        }
++        return fromUpstream(hr);
++    }
++
++    private Mono<ServerResponse> fromUpstream(UpstreamResult.HttpResponse hr) {
++        var resp = ServerResponse.status(hr.status())
++            .headers(h -> hr.headers().forEach((name, values) -> {
++                if (!isHopByHop(name)) {
++                    h.addAll(name, values);
++                }
++            }));
++        byte[] body = hr.body();
++        return body.length > 0 ? resp.bodyValue(body) : resp.build();
++    }
++
++    private Mono<ServerResponse> fromCached(CachedExchange cached) {
++        var resp = ServerResponse.status(cached.responseStatus())
++            .headers(h -> cached.responseHeadersAsHttpHeaders().forEach((name, values) -> {
++                if (!isHopByHop(name)) {
++                    h.addAll(name, values);
++                }
++            }));
++        byte[] body = cached.responseBodyBytes();
++        return body.length > 0 ? resp.bodyValue(body) : resp.build();
++    }
++
++    private Mono<ServerResponse> transportErrorResponse(UpstreamResult.TransportFailure tf) {
++        ObjectNode root = objectMapper.createObjectNode();
++        root.put("error", "UPSTREAM_TRANSPORT_ERROR");
++        root.put("message", tf.message());
++        try {
++            byte[] bytes = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(root);
++            return ServerResponse.status(HttpStatus.BAD_GATEWAY)
++                .contentType(MediaType.APPLICATION_JSON)
++                .bodyValue(bytes);
++        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
++            return ServerResponse.status(HttpStatus.BAD_GATEWAY)
++                .contentType(MediaType.TEXT_PLAIN)
++                .bodyValue("UPSTREAM_TRANSPORT_ERROR: " + tf.message());
++        }
++    }
++
++    private static byte[] mergeBuffers(List<DataBuffer> buffers) {
++        if (buffers == null || buffers.isEmpty()) {
++            return new byte[0];
++        }
++        byte[] acc = new byte[0];
++        for (DataBuffer buf : buffers) {
++            byte[] chunk = new byte[buf.readableByteCount()];
++            buf.read(chunk);
++            acc = concat(acc, chunk);
++        }
++        return acc;
++    }
++
++    private static byte[] concat(byte[] a, byte[] b) {
++        byte[] c = new byte[a.length + b.length];
++        System.arraycopy(a, 0, c, 0, a.length);
++        System.arraycopy(b, 0, c, a.length, b.length);
++        return c;
++    }
++
+     private static boolean isHopByHop(String name) {
+-        String lower = name.toLowerCase();
++        String lower = name.toLowerCase(Locale.ROOT);
+         return "connection".equals(lower) || "keep-alive".equals(lower)
+             || "transfer-encoding".equals(lower);
+     }
+diff --git a/emitter/src/main/java/com/echo/emitter/upstream/UpstreamClient.java b/emitter/src/main/java/com/echo/emitter/upstream/UpstreamClient.java
+new file mode 100644
+index 0000000..aed5895
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/upstream/UpstreamClient.java
+@@ -0,0 +1,70 @@
++package com.echo.emitter.upstream;
++
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpMethod;
++import org.springframework.web.reactive.function.client.WebClient;
++import org.springframework.web.reactive.function.client.WebClientResponseException;
++import reactor.core.publisher.Mono;
++
++/**
++ * Calls the configured real API (full absolute URL built by the caller).
++ */
++public class UpstreamClient {
++
++    private final WebClient webClient;
++
++    public UpstreamClient(WebClient upstreamWebClient) {
++        this.webClient = upstreamWebClient;
++    }
++
++    public Mono<UpstreamResult> exchange(
++            HttpMethod method,
++            String absoluteUrl,
++            HttpHeaders headers,
++            byte[] body
++    ) {
++        WebClient.RequestBodySpec spec = webClient
++            .method(method)
++            .uri(absoluteUrl)
++            .headers(h -> headers.forEach((name, values) -> {
++                if (!isHopByHop(name)) {
++                    h.addAll(name, values);
++                }
++            }));
++
++        var retrieve = body != null && body.length > 0
++            ? spec.bodyValue(body).retrieve()
++            : spec.retrieve();
++
++        return retrieve
++            .onStatus(status -> true, clientResponse -> Mono.empty())
++            .toEntity(byte[].class)
++            .map(entity -> {
++                HttpHeaders responseHeaders = new HttpHeaders();
++                entity.getHeaders().forEach(responseHeaders::addAll);
++                byte[] responseBody = entity.getBody() != null ? entity.getBody() : new byte[0];
++                return (UpstreamResult) new UpstreamResult.HttpResponse(
++                    entity.getStatusCode().value(),
++                    responseHeaders,
++                    responseBody
++                );
++            })
++            .onErrorResume(WebClientResponseException.class, e -> Mono.fromCallable(() ->
++                (UpstreamResult) new UpstreamResult.HttpResponse(
++                    e.getStatusCode().value(),
++                    e.getHeaders(),
++                    e.getResponseBodyAsByteArray() != null ? e.getResponseBodyAsByteArray() : new byte[0]
++                )))
++            .onErrorResume(e -> Mono.just(new UpstreamResult.TransportFailure(
++                e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(),
++                e
++            )));
++    }
++
++    private static boolean isHopByHop(String name) {
++        String lower = name.toLowerCase();
++        return "connection".equals(lower) || "keep-alive".equals(lower)
++            || "transfer-encoding".equals(lower)
++            || "host".equals(lower);
++    }
++}
+diff --git a/emitter/src/main/java/com/echo/emitter/upstream/UpstreamResult.java b/emitter/src/main/java/com/echo/emitter/upstream/UpstreamResult.java
+new file mode 100644
+index 0000000..130b18a
+--- /dev/null
++++ b/emitter/src/main/java/com/echo/emitter/upstream/UpstreamResult.java
+@@ -0,0 +1,15 @@
++package com.echo.emitter.upstream;
++
++import org.springframework.http.HttpHeaders;
++
++/**
++ * Outcome of calling the real upstream API.
++ */
++public sealed interface UpstreamResult {
++
++    record HttpResponse(int status, HttpHeaders headers, byte[] body) implements UpstreamResult {
++    }
++
++    record TransportFailure(String message, Throwable cause) implements UpstreamResult {
++    }
++}
+diff --git a/emitter/src/main/resources/application.yml b/emitter/src/main/resources/application.yml
+index 239dcb9..9a4eb14 100644
+--- a/emitter/src/main/resources/application.yml
++++ b/emitter/src/main/resources/application.yml
+@@ -9,5 +9,19 @@ echo:
+   emitter:
+     captures-dir: ${CAPTURES_DIR:./captures}
+     wire-mock-port: ${WIREMOCK_PORT:8090}
++    # Live upstream + disk cache (optional). When false, emitter replays WireMock file mappings only.
++    live-with-cache-enabled: ${EMITTER_LIVE_WITH_CACHE_ENABLED:false}
++    # Required when live-with-cache-enabled is true — same idea as BACKEND_BASE_URL on capture (no trailing slash recommended).
++    upstream-base-url: ${EMITTER_UPSTREAM_BASE_URL:}
++    upstream-insecure-ssl: ${EMITTER_UPSTREAM_INSECURE_SSL:false}
++    # Default preset: transport errors + HTTP 5xx consult live-cache (comma tokens: 5xx, 4xx, non-2xx, or numeric codes).
++    cache-fallback-on-transport: ${EMITTER_CACHE_FALLBACK_ON_TRANSPORT:true}
++    cache-fallback-http-statuses: ${EMITTER_CACHE_FALLBACK_HTTP_STATUSES:5xx}
++    # Optional: header names excluded from cache signature (case-insensitive), e.g. authorization
++    # cache-match-header-excludes:
++    #   - authorization
++    # When non-empty, only these headers participate in the signature:
++    # cache-match-header-includes:
++    #   - content-type
+     # Optional: reload mappings from disk on this interval (ms). Omit to disable.
+     # reload-mappings-fixed-delay-ms: 30000
+diff --git a/emitter/src/test/java/com/echo/emitter/EmitterLiveCacheIntegrationTest.java b/emitter/src/test/java/com/echo/emitter/EmitterLiveCacheIntegrationTest.java
+new file mode 100644
+index 0000000..f347bee
+--- /dev/null
++++ b/emitter/src/test/java/com/echo/emitter/EmitterLiveCacheIntegrationTest.java
+@@ -0,0 +1,134 @@
++package com.echo.emitter;
++
++import okhttp3.mockwebserver.MockResponse;
++import okhttp3.mockwebserver.MockWebServer;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.MethodOrderer;
++import org.junit.jupiter.api.Order;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.TestMethodOrder;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.autoconfigure.web.reactive.AutoConfigureWebTestClient;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.http.MediaType;
++import org.springframework.test.context.DynamicPropertyRegistry;
++import org.springframework.test.context.DynamicPropertySource;
++import org.springframework.test.web.reactive.server.WebTestClient;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.stream.Stream;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
++@AutoConfigureWebTestClient
++@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
++class EmitterLiveCacheIntegrationTest {
++
++    static final MockWebServer MOCK_UPSTREAM = new MockWebServer();
++    static Path capturesDir;
++
++    static {
++        try {
++            MOCK_UPSTREAM.start();
++        } catch (IOException e) {
++            throw new RuntimeException(e);
++        }
++    }
++
++    @AfterAll
++    static void tearDown() throws IOException {
++        MOCK_UPSTREAM.shutdown();
++    }
++
++    @DynamicPropertySource
++    static void props(DynamicPropertyRegistry registry) throws IOException {
++        if (capturesDir == null) {
++            capturesDir = Files.createTempDirectory("echo-emitter-live-cache");
++            Files.createDirectories(capturesDir.resolve("mappings"));
++            Files.createDirectories(capturesDir.resolve("live-cache"));
++        }
++        registry.add("echo.emitter.captures-dir", () -> capturesDir.toAbsolutePath().toString());
++        registry.add("echo.emitter.wire-mock-port", () -> 0);
++        registry.add("echo.emitter.live-with-cache-enabled", () -> true);
++        registry.add("echo.emitter.upstream-base-url", () -> "http://127.0.0.1:" + MOCK_UPSTREAM.getPort());
++        registry.add("echo.emitter.cache-fallback-http-statuses", () -> "5xx");
++        registry.add("echo.emitter.cache-fallback-on-transport", () -> true);
++    }
++
++    @Autowired
++    WebTestClient webTestClient;
++
++    @Test
++    @Order(1)
++    void cachesSuccessfulUpstreamThenReturnsCacheOn503() throws IOException {
++        MOCK_UPSTREAM.enqueue(new MockResponse().setBody("live-ok").setResponseCode(200)
++            .addHeader("Content-Type", "text/plain"));
++        webTestClient
++            .get()
++            .uri("/echo/emitter/api/widget")
++            .exchange()
++            .expectStatus().isOk()
++            .expectBody(String.class).isEqualTo("live-ok");
++
++        MOCK_UPSTREAM.enqueue(new MockResponse().setResponseCode(503).setBody("upstream-down"));
++        webTestClient
++            .get()
++            .uri("/echo/emitter/api/widget")
++            .exchange()
++            .expectStatus().isOk()
++            .expectBody(String.class).isEqualTo("live-ok");
++
++        try (Stream<Path> cacheFiles = Files.list(capturesDir.resolve("live-cache"))) {
++            assertThat(cacheFiles).anyMatch(p -> p.toString().endsWith(".json"));
++        }
++    }
++
++    @Test
++    @Order(2)
++    void differentRequestBodyDoesNotHitCacheOn503() {
++        MOCK_UPSTREAM.enqueue(new MockResponse().setBody("a").setResponseCode(200));
++        webTestClient
++            .post()
++            .uri("/echo/emitter/api/post")
++            .contentType(MediaType.TEXT_PLAIN)
++            .bodyValue("one")
++            .exchange()
++            .expectStatus().isOk()
++            .expectBody(String.class).isEqualTo("a");
++
++        MOCK_UPSTREAM.enqueue(new MockResponse().setResponseCode(503).setBody("fail"));
++        webTestClient
++            .post()
++            .uri("/echo/emitter/api/post")
++            .contentType(MediaType.TEXT_PLAIN)
++            .bodyValue("two")
++            .exchange()
++            .expectStatus().isEqualTo(503)
++            .expectBody(String.class).isEqualTo("fail");
++    }
++
++    @Test
++    @Order(3)
++    void differentHeaderBreaksSignatureSo503NotServedFromCache() {
++        MOCK_UPSTREAM.enqueue(new MockResponse().setBody("x").setResponseCode(200));
++        webTestClient
++            .get()
++            .uri("/echo/emitter/api/hdr")
++            .header("X-Echo-Token", "alpha")
++            .exchange()
++            .expectStatus().isOk()
++            .expectBody(String.class).isEqualTo("x");
++
++        MOCK_UPSTREAM.enqueue(new MockResponse().setResponseCode(503).setBody("nope"));
++        webTestClient
++            .get()
++            .uri("/echo/emitter/api/hdr")
++            .header("X-Echo-Token", "beta")
++            .exchange()
++            .expectStatus().isEqualTo(503)
++            .expectBody(String.class).isEqualTo("nope");
++    }
++}
+diff --git a/emitter/src/test/java/com/echo/emitter/cache/CacheFallbackMatcherTest.java b/emitter/src/test/java/com/echo/emitter/cache/CacheFallbackMatcherTest.java
+new file mode 100644
+index 0000000..0904a8e
+--- /dev/null
++++ b/emitter/src/test/java/com/echo/emitter/cache/CacheFallbackMatcherTest.java
+@@ -0,0 +1,31 @@
++package com.echo.emitter.cache;
++
++import org.junit.jupiter.api.Test;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++class CacheFallbackMatcherTest {
++
++    @Test
++    void parses5xxAndTransportDefaults() {
++        CacheFallbackMatcher m = CacheFallbackMatcher.parse(true, "5xx");
++        assertThat(m.fallbackOnTransport()).isTrue();
++        assertThat(m.matchesHttpStatus(503)).isTrue();
++        assertThat(m.matchesHttpStatus(404)).isFalse();
++    }
++
++    @Test
++    void parsesNon2xx() {
++        CacheFallbackMatcher m = CacheFallbackMatcher.parse(false, "non-2xx");
++        assertThat(m.matchesHttpStatus(404)).isTrue();
++        assertThat(m.matchesHttpStatus(200)).isFalse();
++    }
++
++    @Test
++    void parsesExplicitCodes() {
++        CacheFallbackMatcher m = CacheFallbackMatcher.parse(false, "502, 418");
++        assertThat(m.matchesHttpStatus(502)).isTrue();
++        assertThat(m.matchesHttpStatus(418)).isTrue();
++        assertThat(m.matchesHttpStatus(500)).isFalse();
++    }
++}

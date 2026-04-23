@@ -13,12 +13,19 @@
 
     <artifactId>echo-emitter</artifactId>
     <name>Echo Emitter</name>
-    <description>Replays recorded request/response mappings; returns 500 when no match</description>
+    <description>Replays WireMock mappings, or optional live upstream with disk-backed cache fallback</description>
 
     <dependencies>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webflux</artifactId>
+        </dependency>
+        <!-- macOS: native DNS resolver for Netty/Reactor (fixes DnsServerAddressStreamProvider / UnsatisfiedLinkError). -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-resolver-dns-native-macos</artifactId>
+            <classifier>osx-aarch_64</classifier>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.wiremock</groupId>
@@ -28,6 +35,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp3</groupId>
+            <artifactId>mockwebserver</artifactId>
+            <version>4.12.0</version>
             <scope>test</scope>
         </dependency>
     </dependencies>
